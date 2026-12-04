@@ -46,7 +46,10 @@ h2{margin:0 0 14px;font-size:22px}
 .edited>.text{background:var(--edit);border-color:var(--edit-line)}
 .bad>.text{border-color:var(--error);box-shadow:0 0 0 2px #b3261e30}
 .zh{display:none;font-size:13px;color:var(--muted);padding:3px 2px 0}
-body.show-zh .zh{display:block}
+body.show-zh .zh,.zh.changed{display:block}
+.zh.text{color:var(--ink);font-size:14px;margin-top:4px;padding:4px 10px}
+.zh.changed{background:var(--edit);border-color:var(--edit-line)}
+.zh.locked{border-style:dashed;cursor:default}
 .orig,.warn,.shared{font-size:12.5px;padding:3px 2px 0;color:var(--muted)}
 .orig button{font-size:11.5px;padding:0 7px;margin-left:6px}
 .warn{color:var(--error);font-weight:600}
@@ -142,15 +145,23 @@ function addLine(n, ch, path) {
 DATA.chapters.forEach((c, i) => index(c.nodes, i, []));
 
 /* ---------- saved edits ---------- */
-let edits = {};            // id -> {orig, text?, note?}
+let edits = {};            // id -> {orig, text?, zhOrig, zh?, note?}   text = English, zh = Chinese
+const LANG = {
+  en: {text: "text", orig: "orig", base: id => lines[id].en},
+  zh: {text: "zh", orig: "zhOrig", base: id => lines[id].zh},
+};
 let storageOk = true;
 try { edits = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch (e) { storageOk = false; }
-for (const e of Object.values(edits)) if (e.text !== undefined) e.text = tidy(e.text);   // closed mid-typing
+for (const e of Object.values(edits)) {     // closed mid-typing
+  if (e.text !== undefined) e.text = tidy(e.text);
+  if (e.zh !== undefined) e.zh = tidy(e.zh);
+}
 function clean() {
   for (const [id, e] of Object.entries(edits)) {
     if (!lines[id] && !where[id]) continue;          // keep unknown ids so nothing is lost
     if (e.text !== undefined && lines[id] && e.text === lines[id].en) delete e.text;
-    if (e.text === undefined && !e.note) delete edits[id];
+    if (e.zh !== undefined && lines[id] && e.zh === lines[id].zh) delete e.zh;
+    if (e.text === undefined && e.zh === undefined && !e.note) delete edits[id];
   }
 }
 function persist() {
@@ -161,6 +172,11 @@ function persist() {
   updateCounts();
 }
 const current = id => edits[id]?.text ?? lines[id].en;
+const currentZh = id => edits[id]?.zh ?? lines[id].zh;
+const valueOf = (id, lang) => lang === "zh" ? currentZh(id) : current(id);
+const changedIn = (id, lang) => edits[id]?.[LANG[lang].text] !== undefined;
+// 界面文字的中文是代码里的字面量，不能从网页改
+const zhLocked = id => lines[id].cls === "ui";
 
 /* ---------- text rules (same as the build script) ---------- */
 function tidy(s) {
@@ -173,8 +189,22 @@ function tidy(s) {
   });
 }
 const count = (s, t) => s.split(t).length - 1;
+function textProblems(text, zh) {
+  const out = [], token = DATA.nameToken;
+  if (!text) return [(zh ? "Chinese: " : "") + "This line cannot be empty."];
+  const rest = text.split(token).join("");
+  if (/[{}\[\]\\"]/.test(rest)) out.push((zh ? "Chinese: " : "") + "Please remove these characters: { } [ ] \\  (the only exception is " + token + ").");
+  if (rest.replace(/\*[^*\s](?:[^*]*[^*\s])?\*/g, "").includes("*")) out.push((zh ? "Chinese: " : "") + "Emphasis needs a pair of asterisks around the word, like *this*.");
+  return out;
+}
+function problemsZh(id, text) {
+  const out = textProblems(text, true), token = DATA.nameToken, en = current(id);
+  if (text && count(text, token) !== count(en, token)) out.push("Chinese: this line should contain " + token + " exactly " + count(en, token) + " time(s), like the English.");
+  if (text && text.includes("*") !== en.includes("*")) out.push(en.includes("*") ? "Chinese: mark the emphasised word with *asterisks*, like the English." : "Chinese: please remove the asterisks (the English has no emphasis).");
+  return out;
+}
 function problems(id, text) {
-  const zh = lines[id].zh, out = [], token = DATA.nameToken;
+  const zh = currentZh(id), out = [], token = DATA.nameToken;
   if (!text) return ["This line cannot be empty."];
   const rest = text.split(token).join("");
   if (/[{}\[\]\\"]/.test(rest)) out.push("Please remove these characters: { } [ ] \\  (the only exception is " + token + ").");
@@ -207,35 +237,44 @@ function fit() {
 }
 
 /* ---------- one editable line ---------- */
-function setText(id, text) {
+function setText(id, text, lang = "en") {
+  const L = LANG[lang];
   for (const other of (DATA.linked[id] || [id])) {
-    const e = edits[other] || (edits[other] = {orig: lines[other].en});
-    if (e.text === undefined) e.orig = lines[other].en;
-    e.text = text;
+    const e = edits[other] || (edits[other] = {});
+    if (e[L.text] === undefined) e[L.orig] = L.base(other);
+    e[L.text] = text;
   }
   persist();
   (DATA.linked[id] || [id]).forEach(refresh);
 }
-function revert(id) {
-  for (const other of (DATA.linked[id] || [id])) if (edits[other]) delete edits[other].text;
+function revert(id, lang = "en") {
+  for (const other of (DATA.linked[id] || [id])) if (edits[other]) delete edits[other][LANG[lang].text];
   persist();
   (DATA.linked[id] || [id]).forEach(refresh);
 }
 function refresh(id) {
   document.querySelectorAll('[data-line="' + id + '"]').forEach(box => {
-    const e = edits[id], changed = e?.text !== undefined, text = current(id);
-    const field = box.querySelector(":scope>.text");
-    if (field.textContent !== text) field.textContent = text;
-    const bad = problems(id, text);
+    const e = edits[id], changed = changedIn(id, "en"), zhChanged = changedIn(id, "zh");
+    const field = box.querySelector(":scope>.text:not(.zh)"), zhField = box.querySelector(":scope>.zh");
+    if (field.textContent !== current(id)) field.textContent = current(id);
+    if (zhField.textContent !== currentZh(id)) zhField.textContent = currentZh(id);
+    const bad = problems(id, current(id)), badZh = zhChanged ? problemsZh(id, currentZh(id)) : [];
     box.classList.toggle("edited", changed);
-    box.classList.toggle("bad", bad.length > 0);
+    zhField.classList.toggle("changed", zhChanged);
+    box.classList.toggle("bad", bad.length + badZh.length > 0);
     const extra = box.querySelector(":scope>.extra");
     extra.replaceChildren();
     bad.forEach(b => extra.append(el("div", {class: "warn"}, b)));
+    badZh.forEach(b => extra.append(el("div", {class: "warn"}, b)));
     if (changed) {
       extra.append(el("div", {class: "orig"}, "Original: " + lines[id].en,
         el("button", {onclick: () => revert(id)}, "Undo")));
       if (e.orig !== lines[id].en) extra.append(el("div", {class: "warn"}, "The script was updated after you edited this line. Your text was based on: " + e.orig));
+    }
+    if (zhChanged) {
+      extra.append(el("div", {class: "orig"}, "Original Chinese: " + lines[id].zh,
+        el("button", {onclick: () => revert(id, "zh")}, "Undo")));
+      if (e.zhOrig !== lines[id].zh) extra.append(el("div", {class: "warn"}, "The script was updated after you edited this Chinese line. Your text was based on: " + e.zhOrig));
     }
   });
   markTabs();
@@ -244,7 +283,7 @@ function noteArea(id) {
   const area = el("textarea", {class: "note", placeholder: "Note to the author (for example: add a line after this one, or why you changed it)"});
   area.value = edits[id]?.note || "";
   area.addEventListener("input", () => {
-    const e = edits[id] || (edits[id] = {orig: lines[id]?.en ?? ""});
+    const e = edits[id] || (edits[id] = {});
     if (area.value.trim()) e.note = area.value; else delete e.note;
     persist();
   });
@@ -257,30 +296,39 @@ function noteButton(id, host) {
     area.focus();
   }}, "+ note");
 }
-function lineBox(n, who) {
-  const id = n.id;
-  const box = el("div", {class: "line " + (n.cls || ""), "data-line": id, "data-id": id});
-  const field = el("div", {class: "text", spellcheck: "true", lang: "en"});
+function editable(id, lang) {
+  const L = LANG[lang];
+  const field = el("div", {class: lang === "zh" ? "zh text" : "text", spellcheck: lang === "en" ? "true" : "false", lang});
+  field.textContent = valueOf(id, lang);
+  if (lang === "zh" && zhLocked(id)) {
+    field.classList.add("locked");
+    field.title = "Chinese menu text is used by the game code and cannot be edited here. Leave a note instead.";
+    return field;
+  }
   field.setAttribute("contenteditable", "plaintext-only");
   if (field.contentEditable !== "plaintext-only") field.setAttribute("contenteditable", "true");
-  field.textContent = current(id);
   field.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); field.blur(); } });
   field.addEventListener("input", () => {
     // save while typing; tidy up quotes and spaces when leaving the box
-    const e = edits[id] || (edits[id] = {orig: lines[id].en});
-    if (e.text === undefined) e.orig = lines[id].en;
-    e.text = field.textContent;
+    const e = edits[id] || (edits[id] = {});
+    if (e[L.text] === undefined) e[L.orig] = L.base(id);
+    e[L.text] = field.textContent;
     try { localStorage.setItem(KEY, JSON.stringify(edits)); } catch (err) { storageOk = false; }
   });
   field.addEventListener("blur", () => {
     const text = tidy(field.textContent);
-    if (text === current(id) && text === field.textContent && edits[id]?.text === undefined) return;
-    setText(id, text);
+    if (text === valueOf(id, lang) && text === field.textContent && !changedIn(id, lang)) return;
+    setText(id, text, lang);
   });
+  return field;
+}
+function lineBox(n, who) {
+  const id = n.id;
+  const box = el("div", {class: "line " + (n.cls || ""), "data-line": id, "data-id": id});
   box.append(
     el("div", {class: "meta"}, el("span", {class: "who"}, who || n.who), el("span", {class: "eid"}, id), noteButton(id, () => box)),
-    field,
-    el("div", {class: "zh", lang: "zh"}, n.zh),
+    editable(id, "en"),
+    editable(id, "zh"),
     el("div", {class: "extra"}));
   if (DATA.linked[id]) box.append(el("div", {class: "shared"}, "The same text appears in " + DATA.linked[id].length + " places (" + DATA.linked[id].join(", ") + "). They change together."));
   if (edits[id]?.note) box.append(noteArea(id));
@@ -393,6 +441,7 @@ function help() {
      ["To add or remove lines, or change how branches work, press “+ note” and describe it. Please do not try to do it inside a line."],
      [DATA.nameToken + " is replaced by the player's nickname. Keep it as it is. *Asterisks* make a word emphasised in the game."],
      ["Blue boxes are choices the player makes. Beige boxes are branches the game picks based on earlier choices. Click the pill buttons to jump between a choice and its consequences."],
+     ["Tick “Show Chinese” to see the Chinese line under each English one. The Chinese can be edited the same way (menu and mini-game text excepted)."],
      ["Text drawn inside pictures (such as chapter title pages) is not on this page. Leave a note if you want it changed."]]
       .map(t => el("li", {}, t[0]))));
   d.open = !localStorage_get("mei-help-seen");
@@ -427,6 +476,10 @@ function renderChanges() {
     if (e.text !== undefined) {
       item.append(el("div", {}, el("del", {}, e.orig)), el("div", {}, e.text));
       if (lines[id]) problems(id, e.text).forEach(b => item.append(el("div", {class: "warn"}, b)));
+    }
+    if (e.zh !== undefined) {
+      item.append(el("div", {lang: "zh"}, el("del", {}, e.zhOrig)), el("div", {lang: "zh"}, e.zh));
+      if (lines[id]) problemsZh(id, e.zh).forEach(b => item.append(el("div", {class: "warn"}, b)));
     }
     if (e.note) item.append(el("div", {class: "orig"}, "Note: " + e.note));
     list.append(item);
@@ -483,7 +536,7 @@ document.getElementById("search").addEventListener("keydown", ev => {
   if (ev.key !== "Enter") return;
   const q = ev.target.value.trim().toLowerCase();
   if (!q) return;
-  const found = ordered.filter(id => (current(id) + " " + lines[id].zh + " " + id).toLowerCase().includes(q));
+  const found = ordered.filter(id => (current(id) + " " + currentZh(id) + " " + id).toLowerCase().includes(q));
   if (!found.length) { say("Nothing found for “" + ev.target.value + "”."); return; }
   hit = q === lastQuery ? (hit + 1) % found.length : 0;
   lastQuery = q;
@@ -511,7 +564,8 @@ document.getElementById("save").onclick = async () => {
   persist();
   const list = Object.entries(edits).map(([id, e]) => ({id, ...e}));
   if (!list.length) { say("There is nothing to download yet."); return; }
-  const bad = list.filter(e => e.text !== undefined && lines[e.id] && problems(e.id, e.text).length).map(e => e.id);
+  const bad = list.filter(e => lines[e.id] && ((e.text !== undefined && problems(e.id, e.text).length) ||
+                                                (e.zh !== undefined && problemsZh(e.id, e.zh).length))).map(e => e.id);
   const json = JSON.stringify({format: "mei-script-edits", version: 1, edits: list}, null, 1);
   const d = new Date(), pad = n => String(n).padStart(2, "0");
   const name = "mei-script-changes-" + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + ".json";
