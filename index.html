@@ -99,6 +99,7 @@ body.show-zh .zh,.zh.changed{display:block}
   <button id="changes">My changes (0)</button>
   <button id="load">Load a changes file</button>
   <button id="save" class="primary">Download my changes</button>
+  <button id="clear">Clear all</button>
   <input type="file" id="file" accept=".json" hidden>
   <div id="msg"></div>
 </header>
@@ -584,6 +585,16 @@ document.getElementById("save").onclick = async () => {
   }
   say(bad.length ? "Downloaded, but please fix the red lines first if you can: " + bad.join(", ")
                  : "Downloaded " + list.length + " change(s). Send that file to the author.");
+};
+// 作者合并之后，旧的改动和备注还留在浏览器里；这里一键清空，重新开始
+document.getElementById("clear").onclick = () => {
+  const n = Object.keys(edits).length;
+  if (!n) { say("There is nothing to clear."); return; }
+  if (!confirm("Delete all " + n + " change(s) and notes saved in this browser? Download them first if the author has not received them yet.")) return;
+  edits = {};
+  persist();
+  show(page === "changes" ? "changes" : (typeof page === "number" ? page : 0));
+  say("Cleared. You are starting fresh.");
 };
 document.getElementById("load").onclick = () => document.getElementById("file").click();
 document.getElementById("file").onchange = async ev => {
